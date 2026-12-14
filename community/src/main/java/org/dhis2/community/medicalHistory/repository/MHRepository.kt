@@ -2,11 +2,10 @@ package org.dhis2.community.medicalHistory.repository
 
 import android.os.Build
 import androidx.annotation.RequiresApi
-import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.dhis2.commons.bindings.dataElement
-import org.dhis2.community.common.COMMUNITY_NAMESPACE
+import org.dhis2.community.common.readCommunityConfig
 import org.dhis2.community.medicalHistory.models.MedicalHistoryConfig
 import org.hisp.dhis.android.core.D2
 import org.hisp.dhis.android.core.enrollment.EnrollmentStatus
@@ -24,66 +23,95 @@ class MHRepository(
 ) {
     private val TAG = MHRepository::class.java.simpleName
 
+    @Suppress("SENSELESS_COMPARISON")
     fun getMedicalHistoryConfigs(): MedicalHistoryConfig {
-        return try {
-            val entries = d2.dataStoreModule()
-                .dataStore()
-                .byNamespace()
-                .eq(COMMUNITY_NAMESPACE)
-                .blockingGet()
-
-            val entry = entries.firstOrNull { it.key() == "medicalHistory" }
-            val rawValue = entry?.value()
-
-            if (rawValue.isNullOrBlank()) {
-                return MedicalHistoryConfig(
-                    medicalHistoryConfig = emptyList(),
-                    baseProgram = emptyList()
+        val fallback = MedicalHistoryConfig(
+            medicalHistoryConfig = emptyList(),
+            baseProgram = emptyList(),
+        )
+        val config = d2.readCommunityConfig("medicalHistory", fallback)
+        val basePrograms = (config.baseProgram ?: emptyList()).filterNotNull().filter { baseProgram ->
+            val stage = baseProgram.baseProgramStageUid
+                ?.takeIf { programStageExists(it) }
+                ?.let { d2.programModule().programStages().uid(it).blockingGet() }
+            val valid = programExists(baseProgram.baseProgramUid) &&
+                stage?.program()?.uid() == baseProgram.baseProgramUid
+            if (!valid) {
+                Timber.tag(TAG).w(
+                    "Ignoring medical history base program '%s': program or stage is not configured",
+                    baseProgram.baseProgramUid,
                 )
             }
-
-            val cleanedValue = when {
-                rawValue.startsWith("JsonWrapper(json=") ->
-                    rawValue.removePrefix("JsonWrapper(json=").removeSuffix(")")
-
-                rawValue.startsWith("\"") ->
-                    Gson().fromJson(rawValue, String::class.java)
-
-                else -> rawValue
-            }
-
-            if (!cleanedValue.trim().startsWith("{")) {
-                return MedicalHistoryConfig(
-                    medicalHistoryConfig = emptyList(),
-                    baseProgram = emptyList()
-                )
-            }
-
-            val config = Gson().fromJson(cleanedValue, MedicalHistoryConfig::class.java)
-
-            MedicalHistoryConfig(
-                medicalHistoryConfig = config.medicalHistoryConfig,
-                baseProgram = config.baseProgram
-            )
-
-        } catch (e: Exception) {
-            e.printStackTrace()
-            MedicalHistoryConfig(
-                medicalHistoryConfig = emptyList(),
-                baseProgram = emptyList()
-            )
+            valid
         }
+        val items = (config.medicalHistoryConfig ?: emptyList()).filterNotNull().mapNotNull { item ->
+            val summary = item.summary
+            if (summary == null || summary.type == null || summary.separator == null ||
+                summary.emptyValue == null || summary.format == null
+            ) {
+                Timber.tag(TAG).w("Ignoring medical history item '%s': required summary fields are missing", item.name)
+                return@mapNotNull null
+            }
+            if (!dataElementExists(item.targetDE)) {
+                Timber.tag(TAG).w("Ignoring medical history item '%s': target data element is missing", item.name)
+                return@mapNotNull null
+            }
+
+            val sources = (item.source ?: emptyList()).filterNotNull().mapNotNull { source ->
+                if (!programExists(source.sourceProgramUid) ||
+                    !programStageExists(source.sourceProgramStageUid)
+                ) {
+                    Timber.tag(TAG).w(
+                        "Ignoring source in medical history item '%s': source program or stage is missing",
+                        item.name,
+                    )
+                    return@mapNotNull null
+                }
+                val dataElements = (source.sourceDEs ?: emptyList()).filterNotNull().filter { sourceDE ->
+                    val valid = dataElementExists(sourceDE.uid)
+                    if (!valid) {
+                        Timber.tag(TAG).w(
+                            "Ignoring missing source data element '%s' in medical history item '%s'",
+                            sourceDE.uid,
+                            item.name,
+                        )
+                    }
+                    valid
+                }
+                source.copy(sourceDEs = dataElements)
+            }
+            item.copy(source = sources)
+        }
+        return config.copy(medicalHistoryConfig = items, baseProgram = basePrograms)
     }
+
+    private fun programExists(uid: String?): Boolean =
+        !uid.isNullOrBlank() && d2.programModule().programs().uid(uid).blockingGet() != null
+
+    private fun programStageExists(uid: String?): Boolean =
+        !uid.isNullOrBlank() && d2.programModule().programStages().uid(uid).blockingGet() != null
+
+    private fun dataElementExists(uid: String?): Boolean =
+        !uid.isNullOrBlank() && d2.dataElementModule().dataElements().uid(uid).blockingGet() != null
 
      fun updateSummaryValues(
         teiUid: String,
         baseProgramUid: String,
         summaries: Map<String, String>
     ) {
+         if (!programExists(baseProgramUid)) {
+             Timber.tag(TAG).w("Skipping medical history summary update: base program is missing")
+             return
+         }
 
-        val baseProgramStageUid =
-            getMedicalHistoryConfigs().baseProgram.firstOrNull()
-                ?.baseProgramStageUid
+         val baseProgramStageUid =
+             getMedicalHistoryConfigs().baseProgram.firstOrNull()
+                 ?.baseProgramStageUid
+                 ?.takeIf { programStageExists(it) }
+                 ?: run {
+                     Timber.tag(TAG).w("Skipping medical history summary update: base stage is missing")
+                     return
+                 }
 
         // ?.uid().toString() used to yield the literal string "null" when the TEI had no base
         // event, and writing a data value against event "null" fails the same foreign key at
@@ -105,8 +133,13 @@ class MHRepository(
 
         // Only write values that actually changed. Rewriting an identical summary flags the event
         // TO_POST and re-uploads it on every sync, for every TEI, forever.
+        val validSummaries = summaries.filter { (deUid, _) ->
+            val exists = dataElementExists(deUid)
+            if (!exists) Timber.tag(TAG).w("Skipping missing target data element '%s'", deUid)
+            exists
+        }
         var changed = false
-        summaries.forEach { (deUid, newValue) ->
+        validSummaries.forEach { (deUid, newValue) ->
             val valueRepository = d2.trackedEntityModule().trackedEntityDataValues()
                 .value(eventUid, deUid)
 
@@ -129,6 +162,14 @@ class MHRepository(
         programUid: String,
         programStageUid: String? = null
     ): Event? {
+        if (!programExists(programUid)) {
+            Timber.tag(TAG).w("Skipping event lookup: program '%s' is missing", programUid)
+            return null
+        }
+        if (!programStageUid.isNullOrBlank() && !programStageExists(programStageUid)) {
+            Timber.tag(TAG).w("Skipping event lookup: program stage '%s' is missing", programStageUid)
+            return null
+        }
         val enrollments = d2.enrollmentModule().enrollments()
             .byTrackedEntityInstance().eq(teiUid)
             .byProgram().eq(programUid)
@@ -153,11 +194,24 @@ class MHRepository(
         deUid: String,
         programStageUid: String?
     ): String? {
+        if (!programExists(programUid)) {
+            Timber.tag(TAG).w("Skipping medical history read: program '%s' is missing", programUid)
+            return null
+        }
+        if (!dataElementExists(deUid)) {
+            Timber.tag(TAG).w("Skipping medical history read: data element '%s' is missing", deUid)
+            return null
+        }
+        if (programStageUid.isNullOrBlank() || !programStageExists(programStageUid)) {
+            Timber.tag(TAG).w("Skipping medical history read: program stage '%s' is missing", programStageUid)
+            return null
+        }
 
         val event = getLatestEvent(teiUid, programUid, programStageUid)
+            ?: return null
 
         val dataValue = d2.trackedEntityModule().trackedEntityDataValues()
-            .value(event?.uid() ?: "", deUid)
+            .value(event.uid(), deUid)
             .blockingGet()?.value()
 
         if (dataValue.isNullOrBlank()) {
@@ -170,7 +224,8 @@ class MHRepository(
         deUid: String
     ): String {
         return d2.dataElement(deUid)
-            ?.displayFormName().toString()
+            ?.displayFormName()
+            ?: deUid
     }
 
     fun getTeiUidsWithActiveEnrollmentForProgram(programUid: String): List<String> {
@@ -203,6 +258,14 @@ class MHRepository(
         startDate: Date,
         endDate: Date
     ): Boolean {
+        if (!programExists(programUid) || !programStageExists(programStageUid)) {
+            Timber.tag(TAG).w(
+                "Skipping quarter event lookup: program '%s' or stage '%s' is missing",
+                programUid,
+                programStageUid,
+            )
+            return false
+        }
 
         val enrollment = d2.enrollmentModule().enrollments()
             .byTrackedEntityInstance().eq(teiUid)
@@ -225,6 +288,19 @@ class MHRepository(
         programStageUid: String,
         eventDate: Date
     ): String? {
+        if (!programExists(programUid)) {
+            Timber.tag(TAG).w("Skipping medical history event: program '%s' is missing", programUid)
+            return null
+        }
+        val programStage = d2.programModule().programStages().uid(programStageUid).blockingGet()
+        if (programStage == null || programStage.program()?.uid() != programUid) {
+            Timber.tag(TAG).w(
+                "Skipping medical history event: stage '%s' is missing or does not belong to program '%s'",
+                programStageUid,
+                programUid,
+            )
+            return null
+        }
         val enrollment = d2.enrollmentModule()
             .enrollments()
             .byTrackedEntityInstance().eq(teiUid)
@@ -232,9 +308,14 @@ class MHRepository(
             .byStatus().eq(EnrollmentStatus.ACTIVE)
             .one()
             .blockingGet()
-            ?: throw IllegalStateException(
-                "No active enrollment found for TEI $teiUid"
-            )
+            ?: run {
+                Timber.tag(TAG).w(
+                    "Skipping medical history event: no active enrollment for TEI '%s' in program '%s'",
+                    teiUid,
+                    programUid,
+                )
+                return null
+            }
 
         val enrollmentUid = enrollment.uid()
         val organisationUnitUid = enrollment.organisationUnit()

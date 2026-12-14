@@ -25,12 +25,26 @@ fun D2.readCommunityJson(key: String): String? {
             return null
         }
 
-    val raw = entry.value()?.takeIf { it.isNotBlank() } ?: return null
-    val json = if (raw.startsWith("JsonWrapper(json=")) {
+    val raw = entry.value()?.takeIf { it.isNotBlank() } ?: run {
+        Timber.w("Community config '%s' is blank", key)
+        return null
+    }
+    val unwrapped = if (raw.startsWith("JsonWrapper(json=")) {
         raw.removePrefix("JsonWrapper(json=").removeSuffix(")")
     } else {
         raw
     }
+    val json = if (unwrapped.trimStart().startsWith("\"")) {
+        try {
+            Gson().fromJson(unwrapped, String::class.java)
+        } catch (e: Exception) {
+            Timber.e(e, "Error unwrapping community config '%s'", key)
+            null
+        }
+    } else {
+        unwrapped
+    }
+    if (json == null) return null
     return json.takeIf { it.trim().startsWith("{") }
         ?: run {
             Timber.w("Community config '%s' is not a JSON object", key)

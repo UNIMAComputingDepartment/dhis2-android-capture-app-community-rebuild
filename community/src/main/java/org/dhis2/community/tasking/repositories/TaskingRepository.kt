@@ -1,7 +1,7 @@
 package org.dhis2.community.tasking.repositories
 
 import com.google.gson.Gson
-import org.dhis2.community.common.COMMUNITY_NAMESPACE
+import org.dhis2.community.common.readCommunityJson
 import org.dhis2.community.tasking.models.Task
 import org.dhis2.community.tasking.models.TaskingConfig
 import org.dhis2.community.tasking.utils.Constants
@@ -46,11 +46,12 @@ class TaskingRepository(
 
     fun getCachedConfig() = cachedConfig
 
+    @Suppress("SENSELESS_COMPARISON")
     fun getTaskProgramUids(): List<String> =
         getTaskingConfig()
             .taskProgramConfig
             .mapNotNull { config ->
-                config.programUid.trim().takeIf { uid -> uid.isNotEmpty() }
+                config.programUid?.trim()?.takeIf { uid -> uid.isNotEmpty() }
             }
 
     fun getTaskProgramUid(): String? = getTaskProgramUids().firstOrNull()
@@ -64,58 +65,17 @@ class TaskingRepository(
         }
 
         val config = try {
-            val entries = d2.dataStoreModule().dataStore()
-                .byNamespace().eq(COMMUNITY_NAMESPACE)
-                .blockingGet()
-
-            Timber.d("Found ${entries.size} entries in '$COMMUNITY_NAMESPACE' namespace")
-
-            val taskingEntry = entries.firstOrNull { it.key() == "tasking" }
-
-            if (taskingEntry == null) {
-                Timber.w("No tasking entry found in dataStore")
-                return TaskingConfig(
-                    programTasks = emptyList(),
-                    taskProgramConfig = emptyList()
-                )
-            }
-
-            Timber.d("Found tasking entry: ${taskingEntry.key()}")
-
-            val rawValue = taskingEntry.value()
-            Timber.d("Raw value type: ${rawValue?.javaClass?.name}")
-            Timber.d("Raw tasking config value (first 200 chars): ${rawValue?.take(200)}")
-
-            if (rawValue.isNullOrBlank()) {
-                Timber.w("Tasking config value is null or blank")
-                return TaskingConfig(
-                    programTasks = emptyList(),
-                    taskProgramConfig = emptyList()
-                )
-            }
-
-            // Extract JSON from JsonWrapper format if needed
-            val value = if (rawValue.startsWith("JsonWrapper(json=")) {
-                Timber.d("Detected JsonWrapper format, extracting JSON")
-                // Remove "JsonWrapper(json=" prefix and trailing ")"
-                rawValue.removePrefix("JsonWrapper(json=").removeSuffix(")")
-            } else {
-                rawValue
-            }
-
-            Timber.d("Extracted value (first 200 chars): ${value.take(200)}")
-
-            if (!value.trim().startsWith("{")) {
-                Timber.w("Tasking config value does not start with '{': ${value.take(100)}")
-                return TaskingConfig(
-                    programTasks = emptyList(),
-                    taskProgramConfig = emptyList()
-                )
-            }
-
-            val parsed = Gson().fromJson(value, TaskingConfig::class.java)
+            val json = d2.readCommunityJson("tasking") ?: return TaskingConfig(
+                programTasks = emptyList(),
+                taskProgramConfig = emptyList(),
+            )
+            val parsed = Gson().fromJson(json, TaskingConfig::class.java)
             val config = parsed.sanitized()
-            Timber.d("Successfully parsed tasking config: ${config.taskProgramConfig.size} task programs")
+            Timber.d(
+                "Loaded tasking config from community datastore: %d task program(s), %d source program(s)",
+                config.taskProgramConfig.size,
+                config.programTasks.size,
+            )
             config
         } catch (e: Exception) {
             Timber.e(e, "Error parsing tasking config")
@@ -148,9 +108,10 @@ class TaskingRepository(
      * `NullPointerException: ... Reference.getRef() on a null object reference`. A malformed entry
      * can't be evaluated meaningfully anyway, so we log and drop it rather than crash the worker.
      */
+    @Suppress("SENSELESS_COMPARISON")
     private fun TaskingConfig.sanitized(): TaskingConfig {
-        val safePrograms = (programTasks ?: emptyList()).map { program ->
-            val configs = program.taskConfigs ?: emptyList()
+        val safePrograms = (programTasks ?: emptyList()).filterNotNull().map { program ->
+            val configs = (program.taskConfigs ?: emptyList()).filterNotNull()
             val validConfigs = configs.filter { it.isStructurallyValid() }
             val dropped = configs.size - validConfigs.size
             if (dropped > 0) {
@@ -159,9 +120,18 @@ class TaskingRepository(
                         "'${program.programUid}'"
                 )
             }
-            program.copy(taskConfigs = validConfigs)
+            val teiView = program.teiView ?: TaskingConfig.ProgramTasks.TeiView("", "", "")
+            program.copy(
+                taskConfigs = validConfigs,
+                teiView = teiView.copy(
+                    teiPrimaryAttribute = teiView.teiPrimaryAttribute.orEmpty(),
+                    teiSecondaryAttribute = teiView.teiSecondaryAttribute.orEmpty(),
+                    teiTertiaryAttribute = teiView.teiTertiaryAttribute.orEmpty(),
+                ),
+            )
         }
-        return copy(programTasks = safePrograms)
+        val safeTaskPrograms = (taskProgramConfig ?: emptyList()).filterNotNull()
+        return copy(programTasks = safePrograms, taskProgramConfig = safeTaskPrograms)
     }
 
     @Suppress("SENSELESS_COMPARISON")
@@ -205,6 +175,10 @@ class TaskingRepository(
     }
 
     fun getLatestEnrollment(teiUid: String, programUid: String): Enrollment? {
+        if (teiUid.isNullOrBlank() || programUid.isNullOrBlank()) {
+            Timber.w("Skipping task enrollment lookup because TEI or program UID is blank")
+            return null
+        }
         val enrollment = d2.enrollmentModule().enrollments()
             .byTrackedEntityInstance().eq(teiUid)
             .byProgram().eq(programUid)
@@ -242,6 +216,10 @@ class TaskingRepository(
         if (taskTeiUid.isNullOrEmpty()) return emptyList()
 
         val programUid = getTaskingConfig().taskProgramConfig.firstOrNull()?.programUid
+        if (programUid.isNullOrBlank()) {
+            Timber.w("Skipping task TEI lookup because the task program UID is missing")
+            return emptyList()
+        }
 
         val activeEnrollments = d2.enrollmentModule().enrollments()
             .byProgram().eq(programUid)
@@ -295,6 +273,10 @@ class TaskingRepository(
         val taskTeiUid = getTaskingConfig().taskProgramConfig.firstOrNull()?.teiTypeUid
         val programUid = getTaskingConfig().taskProgramConfig.firstOrNull()?.programUid
         if (taskTeiUid.isNullOrEmpty()) return emptyList()
+        if (programUid.isNullOrBlank()) {
+            Timber.w("Skipping all task lookup because the task program UID is missing")
+            return emptyList()
+        }
 
         val activeEnrollments = d2.enrollmentModule().enrollments()
             .byProgram().eq(programUid)
@@ -410,6 +392,31 @@ class TaskingRepository(
         taskTEITypeUid: String,
         taskProgramUid: String
     ): Boolean {
+        val missingReferences = buildList {
+            if (sourceTeiOrgUnitUid.isNullOrBlank() ||
+                d2.organisationUnitModule().organisationUnits().uid(sourceTeiOrgUnitUid).blockingGet() == null
+            ) {
+                add("organisation unit")
+            }
+            if (taskTEITypeUid.isNullOrBlank() ||
+                d2.trackedEntityModule().trackedEntityTypes().uid(taskTEITypeUid).blockingGet() == null
+            ) {
+                add("tracked entity type")
+            }
+            if (taskProgramUid.isNullOrBlank() ||
+                d2.programModule().programs().uid(taskProgramUid).blockingGet() == null
+            ) {
+                add("task program")
+            }
+        }
+        if (missingReferences.isNotEmpty()) {
+            Timber.tag("CreationEvaluator").w(
+                "Skipping task creation because required metadata is missing: %s",
+                missingReferences.joinToString(),
+            )
+            return false
+        }
+
         val newTeiUid = try {
             d2.trackedEntityModule().trackedEntityInstances().blockingAdd(
                 TrackedEntityInstanceCreateProjection.builder()
@@ -519,6 +526,14 @@ class TaskingRepository(
         enrollmentUd: String,
         eventUid: String?
     ): Event? {
+        if (programUid.isNullOrBlank() || dataElementUid.isNullOrBlank() ||
+            (eventUid == null && enrollmentUd.isNullOrBlank())
+        ) {
+            Timber.tag("TaskingRepository").w(
+                "Skipping event lookup because program, data element, or enrollment UID is missing"
+            )
+            return null
+        }
         val stageUid = stageForDataElement.getOrPut(programUid to dataElementUid) {
             d2.programModule().programStages().byProgramUid()
                 .eq(programUid).blockingGet()
@@ -634,6 +649,10 @@ class TaskingRepository(
         startDate: Date,
         endDate: Date,
     ): List<Event> {
+        if (programUid.isNullOrBlank() || stageUid.isNullOrBlank() || teiUid.isNullOrBlank()) {
+            Timber.w("Skipping task event lookup because program, stage, or TEI UID is missing")
+            return emptyList()
+        }
 
         val occurredEvents =  d2.eventModule().events()
             .byProgramUid().eq(programUid)

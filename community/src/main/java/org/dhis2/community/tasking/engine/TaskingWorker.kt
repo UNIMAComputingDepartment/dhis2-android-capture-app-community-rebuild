@@ -30,10 +30,21 @@ class TaskingWorker(
             repository.invalidateTaskCache()
 
             val config = repository.getTaskingConfig()
-            val taskProgramConfig = config.taskProgramConfig.first()
+            val taskProgramConfig = config.taskProgramConfig.firstOrNull() ?: run {
+                Timber.tag(TAG).w("Skipping tasking evaluation because task program config is missing")
+                return
+            }
             val taskProgramUid = taskProgramConfig.programUid
             val taskTIETypeUid = taskProgramConfig.teiTypeUid
-            val taskingProgramUid = config.taskProgramConfig.first().programUid
+            if (taskProgramUid.isNullOrBlank()) {
+                Timber.tag(TAG).w("Skipping tasking evaluation because task program UID is missing")
+                return
+            }
+            if (taskTIETypeUid.isNullOrBlank()) {
+                Timber.tag(TAG).w("Skipping task creation because task tracked entity type UID is missing")
+                return
+            }
+            val taskingProgramUid = taskProgramUid
             val hasTaskingProgramAccess = repository.hasDataAccessToTasking()
 
             if(!hasTaskingProgramAccess){
@@ -44,6 +55,10 @@ class TaskingWorker(
             config.programTasks.forEach { programTask ->
 
                 val targetProgramUid = programTask.programUid
+                if (targetProgramUid.isNullOrBlank()) {
+                    Timber.tag(TAG).w("Skipping task definitions with a missing source program UID")
+                    return@forEach
+                }
 
                 val tasksToRun = programTask.taskConfigs.filter { !it.frequency.isNullOrEmpty() }
 

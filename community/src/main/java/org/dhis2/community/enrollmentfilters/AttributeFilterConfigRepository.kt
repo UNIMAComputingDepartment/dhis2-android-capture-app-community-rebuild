@@ -1,14 +1,12 @@
 package org.dhis2.community.enrollmentfilters
 
-import com.google.gson.Gson
-import org.dhis2.community.common.COMMUNITY_NAMESPACE
+import org.dhis2.community.common.readCommunityConfig
 import org.dhis2.community.enrollmentfilters.models.AttributeFilterConfig
 import org.dhis2.community.enrollmentfilters.models.FilterOption
 import org.dhis2.community.enrollmentfilters.models.FilterWidget
 import org.dhis2.community.enrollmentfilters.models.FilterableAttribute
 import org.hisp.dhis.android.core.D2
 import org.hisp.dhis.android.core.arch.repositories.scope.RepositoryScope
-import timber.log.Timber
 
 /**
  * Resolves, per program, the ordered list of [FilterableAttribute] shown on the enrollment list.
@@ -104,30 +102,8 @@ class AttributeFilterConfigRepository(
                 FilterOption(code = code, label = option.displayName() ?: code)
             }
 
-    private fun readConfig(): AttributeFilterConfig? {
-        return try {
-            val entry =
-                d2.dataStoreModule().dataStore()
-                    .byNamespace().eq(COMMUNITY_NAMESPACE)
-                    .blockingGet()
-                    .firstOrNull { it.key() == DATASTORE_KEY }
-                    ?: return null
-
-            val raw = entry.value()?.takeIf { it.isNotBlank() } ?: return null
-            val json =
-                if (raw.startsWith("JsonWrapper(json=")) {
-                    raw.removePrefix("JsonWrapper(json=").removeSuffix(")")
-                } else {
-                    raw
-                }
-            Timber.d("Read enrollmentListFilters config: ${json.take(200)}")
-            if (!json.trim().startsWith("{")) return null
-            Gson().fromJson(json, AttributeFilterConfig::class.java)
-        } catch (e: Exception) {
-            Timber.e(e, "Error parsing enrollmentListFilters config")
-            null
-        }
-    }
+    private fun readConfig(): AttributeFilterConfig =
+        d2.readCommunityConfig(DATASTORE_KEY, AttributeFilterConfig())
 
     companion object {
         const val DATASTORE_KEY = "enrollmentListFilters"

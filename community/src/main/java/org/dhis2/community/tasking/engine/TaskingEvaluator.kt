@@ -257,11 +257,16 @@ abstract class TaskingEvaluator(
         tieUid: String,
         tieView: TaskingConfig.ProgramTasks.TeiView
     ): Triple<String, String, String> {
-        fun getAttr(uid: String) =
-            repository.d2.trackedEntityModule().trackedEntityAttributeValues()
+        fun getAttr(uid: String?): String {
+            if (uid.isNullOrBlank()) {
+                Timber.w("Skipping task attribute lookup because the attribute UID is missing")
+                return ""
+            }
+            return repository.d2.trackedEntityModule().trackedEntityAttributeValues()
                 .byTrackedEntityInstance().eq(tieUid)
                 .byTrackedEntityAttribute().eq(uid)
                 .one().blockingGet()?.value() ?: ""
+        }
 
         return Triple(
             getAttr(tieView.teiPrimaryAttribute),
